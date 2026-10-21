@@ -9,7 +9,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
-from .background import BackgroundJobController, JobState
+from .background import BackgroundJobController, JobState, MainThreadCallbackQueue
 from .simulation import EllipseFitResult, RayMappingParameters, fit_ellipse_profile, load_combined_config, load_simulation_config, save_combined_config, save_simulation_config, save_simulation_result, simulate
 from .surface import (
     ANALYSIS_CONFIG_DEFAULTS,
@@ -92,10 +92,13 @@ class MirrorSuiteApp(tk.Tk):
         self.ellipse_fit_source_name: Optional[str] = None
         self.ellipse_result_text = tk.StringVar(value="")
         self.job_status = tk.StringVar(value="")
-        self.jobs = BackgroundJobController(self.after, on_state_change=self._on_job_state)
+        self._closing = False
+        self._callback_queue = MainThreadCallbackQueue()
+        self.jobs = BackgroundJobController(self._callback_queue.schedule, on_state_change=self._on_job_state)
         self._configure_style()
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._callback_poll_id = self.after(20, self._drain_background_callbacks)
 
     def _configure_style(self) -> None:
         style = ttk.Style(self)
@@ -403,6 +406,7 @@ class MirrorSuiteApp(tk.Tk):
         self._run(action)
 
     def _on_close(self) -> None:
+        self._closing = True
         try:
             try:
                 self._save_analysis_configuration()
@@ -411,7 +415,22 @@ class MirrorSuiteApp(tk.Tk):
                 pass
         finally:
             self.jobs.shutdown(wait=False)
+            self._callback_queue.clear()
+            if hasattr(self, "_callback_poll_id"):
+                try:
+                    self.after_cancel(self._callback_poll_id)
+                except tk.TclError:
+                    pass
             self.destroy()
+
+    def _drain_background_callbacks(self) -> None:
+        if self._closing:
+            return
+        try:
+            self._callback_queue.drain()
+        finally:
+            if not self._closing:
+                self._callback_poll_id = self.after(20, self._drain_background_callbacks)
 
     def _on_job_state(self, state: JobState) -> None:
         if hasattr(self, "cancel_job_button"):

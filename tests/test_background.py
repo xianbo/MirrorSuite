@@ -4,7 +4,7 @@ from collections import deque
 
 import pytest
 
-from mirrorsuite.background import BackgroundJobController, JobCancelled, JobState
+from mirrorsuite.background import BackgroundJobController, JobCancelled, JobState, MainThreadCallbackQueue
 
 
 class Scheduler:
@@ -161,3 +161,32 @@ def test_shutdown_cancels_work_and_rejects_new_jobs() -> None:
     with pytest.raises(RuntimeError, match="shut down"):
         controller.submit(lambda token, report: None)
     scheduler.run()
+
+
+def test_main_thread_callback_queue_defers_worker_callback() -> None:
+    callbacks = MainThreadCallbackQueue()
+    called_threads = []
+    worker_thread = []
+
+    def worker() -> None:
+        worker_thread.append(threading.get_ident())
+        callbacks.schedule(0, lambda: called_threads.append(threading.get_ident()))
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+
+    assert called_threads == []
+    assert callbacks.drain() == 1
+    assert called_threads == [threading.get_ident()]
+    assert called_threads[0] != worker_thread[0]
+
+
+def test_main_thread_callback_queue_clear_suppresses_callbacks() -> None:
+    callbacks = MainThreadCallbackQueue()
+    called = []
+    callbacks.schedule(0, lambda: called.append(True))
+
+    assert callbacks.clear() == 1
+    assert callbacks.drain() == 0
+    assert called == []

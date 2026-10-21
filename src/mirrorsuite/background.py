@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import queue
 import threading
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -48,6 +49,38 @@ class _ActiveJob:
 Scheduler = Callable[[int, Callable[[], None]], Any]
 ProgressCallback = Callable[[float], None]
 Work = Callable[[CancellationToken, ProgressCallback], Any]
+
+
+class MainThreadCallbackQueue:
+    def __init__(self) -> None:
+        self._callbacks: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+
+    def schedule(self, delay: int, callback: Callable[[], None]) -> None:
+        if delay != 0:
+            raise ValueError("queued callbacks support zero delay only")
+        self._callbacks.put(callback)
+
+    def drain(self, limit: int = 100) -> int:
+        if limit < 1:
+            raise ValueError("drain limit must be positive")
+        count = 0
+        while count < limit:
+            try:
+                callback = self._callbacks.get_nowait()
+            except queue.Empty:
+                break
+            callback()
+            count += 1
+        return count
+
+    def clear(self) -> int:
+        count = 0
+        while True:
+            try:
+                self._callbacks.get_nowait()
+            except queue.Empty:
+                return count
+            count += 1
 
 
 class BackgroundJobController:
