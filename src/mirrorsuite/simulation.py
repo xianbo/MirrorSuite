@@ -8,7 +8,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import OptimizeWarning, curve_fit, minimize
-from scipy.integrate import cumulative_trapezoid
+from scipy.integrate import cumulative_trapezoid, trapezoid
 from scipy.signal import fftconvolve
 
 from .surface import Profile
@@ -909,8 +909,8 @@ def ray_mapping(profile: Profile, parameters: RayMappingParameters) -> Simulatio
         ideal = np.zeros(detector_bins)
         ideal = _normalized_histogram(ideal_positions, edges)
         error = _normalized_histogram(error_positions, edges)
-    ideal_area = np.trapz(ideal, centers_m)
-    error_area = np.trapz(error, centers_m)
+    ideal_area = trapezoid(ideal, centers_m)
+    error_area = trapezoid(error, centers_m)
     if ideal_area > 0:
         ideal /= ideal_area
     if error_area > 0:
@@ -995,7 +995,7 @@ def _fresnel_focus_kernel(
     frequencies = np.fft.fftshift(np.fft.fftfreq(padded, du))
     coordinates = wavelength_m * distance_m * frequencies
     intensity = np.abs(spectrum) ** 2
-    area = np.trapz(intensity, coordinates)
+    area = trapezoid(intensity, coordinates)
     if area <= 0:
         raise ValueError("Hybrid pupil propagation produced zero intensity")
     return coordinates, intensity / area
@@ -1044,7 +1044,7 @@ def _shadow_near_field_kernel(
     keep = np.abs(pupil) <= crop / 2.0
     coordinates = pupil[keep]
     intensity = intensity[keep]
-    area = np.trapz(intensity, coordinates)
+    area = trapezoid(intensity, coordinates)
     if area <= 0:
         raise ValueError("Hybrid near-field propagation produced zero intensity")
     return coordinates, intensity / area
@@ -1116,8 +1116,8 @@ def hybrid(profile: Profile, parameters: RayMappingParameters) -> SimulationResu
     error = fftconvolve(ray_pdf, error_kernel_grid, mode="same") * spacing
     ideal = np.maximum(ideal, 0.0)
     error = np.maximum(error, 0.0)
-    ideal_area = np.trapz(ideal, target)
-    error_area = np.trapz(error, target)
+    ideal_area = trapezoid(ideal, target)
+    error_area = trapezoid(error, target)
     if ideal_area > 0:
         ideal /= ideal_area
     if error_area > 0:
@@ -1196,7 +1196,7 @@ def _stationary_field(
         outgoing_distance = np.linalg.norm(detector_points[:, None, :] - mirror_points[None, :, :], axis=2)
         optical_path = incident_distance[None, :] + outgoing_distance - (reference_in + actual_q)
         integrand = illumination[None, :] * np.exp(1j * (k * optical_path + phase_error[None, :]))
-        field[start:stop] = np.trapz(integrand, mirror_m, axis=1)
+        field[start:stop] = trapezoid(integrand, mirror_m, axis=1)
     return field
 
 
@@ -1248,8 +1248,8 @@ def stationary_phase(profile: Profile, parameters: RayMappingParameters) -> Simu
     if source_sigma > 0:
         ideal = gaussian_filter1d(ideal, source_sigma / spacing, mode="constant", truncate=5.0)
         error = gaussian_filter1d(error, source_sigma / spacing, mode="constant", truncate=5.0)
-    ideal_area = np.trapz(ideal, detector)
-    error_area = np.trapz(error, detector)
+    ideal_area = trapezoid(ideal, detector)
+    error_area = trapezoid(error, detector)
     if ideal_area > 0:
         ideal /= ideal_area
     if error_area > 0:
@@ -1314,7 +1314,7 @@ def _kirchhoff_field(
         obliquity = cos_detector + cos_wavefront[None, :]
         phase = k * (distance_detector - distance_focus[None, :] - detector_offset_m) + phase_error[None, :]
         integrand = reflectivity[None, :] * np.exp(1j * phase) * obliquity / (distance_focus[None, :] * distance_detector)
-        result[start:stop] = np.trapz(integrand, pupil, axis=1)
+        result[start:stop] = trapezoid(integrand, pupil, axis=1)
     return result
 
 
@@ -1358,7 +1358,7 @@ def _kirchhoff_mirror_field(
             amplitude = obliquity / np.sqrt(np.maximum(outgoing_distance, np.finfo(float).eps))
         else:
             amplitude = obliquity / np.sqrt(np.maximum(incident_distance[None, :] * outgoing_distance, np.finfo(float).eps))
-        result[start:stop] = np.trapz(amplitude * incident_amplitude[None, :] * np.exp(1j * phase), mirror_coordinates, axis=1)
+        result[start:stop] = trapezoid(amplitude * incident_amplitude[None, :] * np.exp(1j * phase), mirror_coordinates, axis=1)
     return result
 
 
@@ -1553,8 +1553,8 @@ def _apply_final_detector_range(result: SimulationResult, half_range_um: float) 
     def captured(original, sampled):
         if original is None or sampled is None:
             return 1.0
-        total = np.trapz(original, result.coordinates_um)
-        return float(np.clip(np.trapz(sampled, coordinates) / total, 0.0, 1.0)) if total > 0 else 0.0
+        total = trapezoid(original, result.coordinates_um)
+        return float(np.clip(trapezoid(sampled, coordinates) / total, 0.0, 1.0)) if total > 0 else 0.0
 
     ideal_metrics = _profile_metrics(coordinates, ideal)
     error_metrics = _profile_metrics(coordinates, error)
