@@ -30,13 +30,16 @@ from .surface import (
     load_analysis_config,
     load_excel_profile,
     profile_to_surface,
+    psd_frequency_to_wavelength,
     profile_from_pasted_table,
+    psd_wavelength_to_frequency,
     psd_log_fit,
     read_surface,
     read_surface_legacy,
     rms_profile_values,
     resample_uniform_profile,
     remove_polynomial_profile,
+    scale_profile_values,
     slope_to_height_profile,
     strehl_ratio,
     strehl_study,
@@ -279,9 +282,15 @@ class MirrorSuiteApp(tk.Tk):
         ttk.Label(coordinates, text="Pixel size").grid(row=1, column=0, sticky="w", pady=2)
         ttk.Entry(coordinates, textvariable=self.profile_pixel_size, width=12).grid(row=1, column=1, sticky="ew", padx=4, pady=2)
         ttk.Button(coordinates, text="Assign", command=lambda: self._run(self.assign_selected_pixel_size)).grid(row=1, column=2, sticky="ew", pady=2)
-        self.profile_pixel_unit = tk.StringVar(value="Pixel size uses profile coordinate unit")
-        ttk.Label(coordinates, textvariable=self.profile_pixel_unit, wraplength=245).grid(row=2, column=0, columnspan=3, sticky="w", pady=(2, 4))
-        ttk.Button(coordinates, text="Centralize coordinates", command=lambda: self._run(self.centralize_selected_profile)).grid(row=3, column=0, columnspan=3, sticky="ew")
+        self.profile_value_scale = tk.StringVar(value="1")
+        ttk.Label(coordinates, text="Y value scale").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Entry(coordinates, textvariable=self.profile_value_scale, width=12).grid(row=2, column=1, sticky="ew", padx=4, pady=2)
+        ttk.Button(coordinates, text="Scale values", command=lambda: self._run(self.scale_selected_profile_values)).grid(row=2, column=2, sticky="ew", pady=2)
+        ttk.Button(coordinates, text="Centralize coordinates", command=lambda: self._run(self.centralize_selected_profile)).grid(row=3, column=0, columnspan=3, sticky="ew", pady=(3, 0))
+        psd_conversion = ttk.Frame(coordinates)
+        psd_conversion.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(5, 0))
+        ttk.Button(psd_conversion, text="Wavelength → frequency", command=lambda: self._run(self.convert_selected_psd_to_frequency)).pack(side="left", fill="x", expand=True)
+        ttk.Button(psd_conversion, text="Frequency → wavelength", command=lambda: self._run(self.convert_selected_psd_to_wavelength)).pack(side="left", fill="x", expand=True, padx=(5, 0))
         coordinates.columnconfigure(1, weight=1)
         crop = ttk.LabelFrame(analysis, text="Crop profile", padding=6)
         crop.pack(fill="x", pady=(0, 7))
@@ -377,6 +386,7 @@ class MirrorSuiteApp(tk.Tk):
             "fit_range_max": self.fit_range_max.get(),
             "fit_xc_limit_mm": self.fit_xc_limit.get(),
             "profile_pixel_size": self.profile_pixel_size.get(),
+            "profile_value_scale": self.profile_value_scale.get(),
             "polynomial_orders": self.fit_polynomial_orders.get(),
             "gaussian_sigma": self.gaussian_sigma.get(),
         }
@@ -397,6 +407,7 @@ class MirrorSuiteApp(tk.Tk):
             self.fit_range_max.set(str(config["fit_range_max"]))
             self.fit_xc_limit.set(str(config["fit_xc_limit_mm"]))
             self.profile_pixel_size.set(str(config["profile_pixel_size"]))
+            self.profile_value_scale.set(str(config["profile_value_scale"]))
             self.fit_polynomial_orders.set(str(config["polynomial_orders"]))
             self.gaussian_sigma.delete(0, "end")
             self.gaussian_sigma.insert(0, str(config["gaussian_sigma"]))
@@ -422,6 +433,7 @@ class MirrorSuiteApp(tk.Tk):
         self.fit_range_max.set(str(values["fit_range_max"]))
         self.fit_xc_limit.set(str(values["fit_xc_limit_mm"]))
         self.profile_pixel_size.set(str(values["profile_pixel_size"]))
+        self.profile_value_scale.set(str(values["profile_value_scale"]))
         self.fit_polynomial_orders.set(str(values["polynomial_orders"]))
         self.gaussian_sigma.delete(0, "end")
         self.gaussian_sigma.insert(0, str(values["gaussian_sigma"]))
@@ -1211,7 +1223,6 @@ class MirrorSuiteApp(tk.Tk):
                     self.profile_pixel_size.set(f"{float(np.mean(spacings)):.9g}")
                 else:
                     self.profile_pixel_size.set("")
-                self.profile_pixel_unit.set(f"Pixel size in {unit}")
         if hasattr(self, "sim_coordinate_unit"):
             is_simulation_profile = isinstance(dataset, Profile) and dataset.kind != "psd"
             self.sim_coordinate_unit.set(dataset.coordinate_unit if is_simulation_profile else "")
@@ -1274,6 +1285,25 @@ class MirrorSuiteApp(tk.Tk):
         if not isinstance(item, Profile):
             raise ValueError("Select a 1D profile")
         self._add(centralize_profile_coordinates(item))
+
+    def scale_selected_profile_values(self) -> None:
+        item = self._selected()
+        if not isinstance(item, Profile):
+            raise ValueError("Select a 1D profile")
+        self._add(scale_profile_values(item, float(self.profile_value_scale.get())))
+        self._save_analysis_configuration()
+
+    def convert_selected_psd_to_frequency(self) -> None:
+        item = self._selected()
+        if not isinstance(item, Profile):
+            raise ValueError("Select a 1D PSD profile")
+        self._add(psd_wavelength_to_frequency(item))
+
+    def convert_selected_psd_to_wavelength(self) -> None:
+        item = self._selected()
+        if not isinstance(item, Profile):
+            raise ValueError("Select a 1D PSD profile")
+        self._add(psd_frequency_to_wavelength(item))
 
     def plot_current(self) -> None:
         def action() -> None:

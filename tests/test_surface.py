@@ -26,14 +26,17 @@ from mirrorsuite.surface import (
     profile_from_pasted_data,
     profile_from_pasted_table,
     profile_to_surface,
+    psd_frequency_to_wavelength,
     psd_log_fit,
     psd_log_slope,
+    psd_wavelength_to_frequency,
     read_surface,
     remove_polynomial_profile,
     resample_uniform_profile,
     rms_height,
     rms_profile_values,
     rms_slope,
+    scale_profile_values,
     save_analysis_config,
     slope_to_height_profile,
     strehl_ratio,
@@ -388,6 +391,44 @@ def test_centralize_profile_coordinates_preserves_spacing_and_values() -> None:
     np.testing.assert_array_equal(np.diff(result.coordinates), np.diff(profile.coordinates))
     np.testing.assert_array_equal(result.values, profile.values)
     assert result.kind == "slope"
+
+
+def test_scale_profile_values_preserves_coordinates_and_metadata() -> None:
+    profile = Profile(np.arange(3.0), np.array([1.0, -2.0, 3.0]), "height", "mm", "nm", "height", "source", "m", "m")
+    result = scale_profile_values(profile, -2.5)
+    np.testing.assert_array_equal(result.coordinates, profile.coordinates)
+    np.testing.assert_allclose(result.values, [-2.5, 5.0, -7.5])
+    assert result.coordinate_unit == "mm"
+    assert result.value_unit == "nm"
+    assert result.kind == "height"
+    assert result.source_kind == "source"
+
+
+def test_scale_profile_values_rejects_nonfinite_factor() -> None:
+    profile = Profile(np.arange(2.0), np.ones(2))
+    with pytest.raises(ValueError, match="finite"):
+        scale_profile_values(profile, np.inf)
+
+
+def test_psd_wavelength_frequency_coordinate_round_trip() -> None:
+    wavelength = Profile(np.array([100.0, 200.0, 400.0]), np.array([1.0, 2.0, 3.0]), "psd", "um", "nm^2 * um", "psd")
+    frequency = psd_wavelength_to_frequency(wavelength)
+    assert frequency.coordinate_unit == "um^-1"
+    np.testing.assert_allclose(frequency.coordinates, [1 / 400, 1 / 200, 1 / 100])
+    np.testing.assert_array_equal(frequency.values, [3, 2, 1])
+    restored = psd_frequency_to_wavelength(frequency)
+    assert restored.coordinate_unit == "um"
+    np.testing.assert_allclose(restored.coordinates, wavelength.coordinates)
+    np.testing.assert_array_equal(restored.values, wavelength.values)
+
+
+def test_psd_coordinate_conversion_validates_metadata_and_positive_values() -> None:
+    height = Profile(np.arange(3.0), np.arange(3.0), kind="height")
+    with pytest.raises(ValueError, match="tagged as psd"):
+        psd_wavelength_to_frequency(height)
+    psd = Profile(np.array([0.0, 1.0]), np.ones(2), coordinate_unit="um", kind="psd")
+    with pytest.raises(ValueError, match="positive"):
+        psd_wavelength_to_frequency(psd)
 
 
 def test_crop_profile_preserves_metadata_and_inclusive_range() -> None:

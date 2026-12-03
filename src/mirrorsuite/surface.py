@@ -35,6 +35,7 @@ ANALYSIS_CONFIG_DEFAULTS = {
     "crop_range_min": "",
     "crop_range_max": "",
     "profile_pixel_size": "",
+    "profile_value_scale": "1",
     "polynomial_orders": "1,2,3",
     "gaussian_sigma": "1",
 }
@@ -887,6 +888,76 @@ def assign_profile_pixel_size(profile: Profile, pixel_size: float) -> Profile:
 def centralize_profile_coordinates(profile: Profile) -> Profile:
     midpoint = 0.5 * (profile.coordinates[0] + profile.coordinates[-1])
     return Profile(profile.coordinates - midpoint, profile.values.copy(), f"{profile.name}_centered", profile.coordinate_unit, profile.value_unit, profile.kind, profile.source_kind, profile.source_coordinate_unit, profile.source_value_unit)
+
+
+def scale_profile_values(profile: Profile, factor: float) -> Profile:
+    scale = float(factor)
+    if not np.isfinite(scale):
+        raise ValueError("Value scale factor must be finite")
+    return Profile(
+        profile.coordinates.copy(),
+        profile.values * scale,
+        f"{profile.name}_scaled_{scale:g}",
+        profile.coordinate_unit,
+        profile.value_unit,
+        profile.kind,
+        profile.source_kind,
+        profile.source_coordinate_unit,
+        profile.source_value_unit,
+    )
+
+
+def psd_wavelength_to_frequency(profile: Profile) -> Profile:
+    if profile.kind != "psd":
+        raise ValueError("Wavelength-to-frequency conversion requires a profile tagged as psd")
+    unit = profile.coordinate_unit.strip().lower()
+    if unit not in _LENGTH_FACTORS:
+        raise ValueError("PSD wavelength coordinate unit must be a supported length unit")
+    if np.any(profile.coordinates <= 0):
+        raise ValueError("PSD wavelengths must be positive")
+    frequencies = 1.0 / profile.coordinates
+    order = np.argsort(frequencies)
+    return Profile(
+        frequencies[order],
+        profile.values[order].copy(),
+        f"{profile.name}_frequency",
+        f"{profile.coordinate_unit}^-1",
+        profile.value_unit,
+        "psd",
+        profile.source_kind,
+        profile.source_coordinate_unit,
+        profile.source_value_unit,
+    )
+
+
+def psd_frequency_to_wavelength(profile: Profile) -> Profile:
+    if profile.kind != "psd":
+        raise ValueError("Frequency-to-wavelength conversion requires a profile tagged as psd")
+    unit = profile.coordinate_unit.strip().lower().replace(" ", "")
+    inverse_suffixes = ("^-1", "-1")
+    base_unit = next((unit[: -len(suffix)] for suffix in inverse_suffixes if unit.endswith(suffix)), "")
+    if base_unit not in _LENGTH_FACTORS:
+        raise ValueError("PSD frequency coordinate unit must use a supported inverse length, for example um^-1")
+    if np.any(profile.coordinates <= 0):
+        raise ValueError("PSD spatial frequencies must be positive")
+    wavelengths = 1.0 / profile.coordinates
+    order = np.argsort(wavelengths)
+    display_base = profile.coordinate_unit.strip()
+    for suffix in inverse_suffixes:
+        if display_base.lower().replace(" ", "").endswith(suffix):
+            display_base = display_base[: -len(suffix)]
+            break
+    return Profile(
+        wavelengths[order],
+        profile.values[order].copy(),
+        f"{profile.name}_wavelength",
+        display_base,
+        profile.value_unit,
+        "psd",
+        profile.source_kind,
+        profile.source_coordinate_unit,
+        profile.source_value_unit,
+    )
 
 
 def crop_profile(profile: Profile, range_min: float, range_max: float) -> Profile:
