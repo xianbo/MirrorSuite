@@ -15,7 +15,9 @@ from .surface import (
     ANALYSIS_CONFIG_DEFAULTS,
     Profile,
     Surface,
+    assign_profile_pixel_size,
     calculate_psd,
+    centralize_profile_coordinates,
     crop_profile,
     extract_profiles,
     export_okona_height,
@@ -240,18 +242,8 @@ class MirrorSuiteApp(tk.Tk):
         ttk.Label(data, textvariable=self.current_name, wraplength=260, justify="left").pack(fill="x", pady=(5, 0))
         ttk.Button(data, text="Save selected…", command=self.save_selected).pack(fill="x", pady=(5, 0))
 
-        view = self._section(primary, "Extract & integrate")
-        self.x_location = self._entry(view, "X location", "0")
-        self.y_location = self._entry(view, "Y location", "0")
-        row = ttk.Frame(view)
-        row.pack(fill="x", pady=(5, 0))
-        ttk.Button(row, text="Extract lines", command=self.extract).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="Plot", command=self.plot_current).pack(side="left", fill="x", expand=True, padx=(5, 0))
-        ttk.Button(view, text="Integrate over X", command=lambda: self.integrate("x")).pack(fill="x", pady=(5, 0))
-        ttk.Button(view, text="Integrate over Y", command=lambda: self.integrate("y")).pack(fill="x", pady=(5, 0))
-
-        analysis = self._section(analysis_column, "Analysis")
-        metadata = ttk.Frame(analysis)
+        metadata_section = self._section(primary, "Profile metadata")
+        metadata = ttk.Frame(metadata_section)
         metadata.pack(fill="x", pady=(0, 6))
         self.profile_type = tk.StringVar(value="profile")
         self.profile_coordinate_unit = tk.StringVar(value="")
@@ -263,11 +255,34 @@ class MirrorSuiteApp(tk.Tk):
         ttk.Label(metadata, text="Value unit").grid(row=2, column=0, sticky="w", pady=2)
         ttk.Entry(metadata, textvariable=self.profile_value_unit, width=12).grid(row=2, column=1, sticky="ew", pady=2)
         metadata.columnconfigure(1, weight=1)
-        ttk.Button(analysis, text="Apply profile metadata", command=self.apply_profile_metadata).pack(fill="x", pady=(0, 7))
-        conversion = ttk.Frame(analysis)
-        conversion.pack(fill="x", pady=(0, 7))
+        ttk.Button(metadata_section, text="Apply profile metadata", command=self.apply_profile_metadata).pack(fill="x", pady=(0, 7))
+        conversion = ttk.Frame(metadata_section)
+        conversion.pack(fill="x")
         ttk.Button(conversion, text="Height → slope", command=self.height_to_slope).pack(side="left", fill="x", expand=True)
         ttk.Button(conversion, text="Slope → height", command=self.slope_to_height).pack(side="left", fill="x", expand=True, padx=(5, 0))
+
+        view = self._section(primary, "Extract & integrate")
+        self.x_location = self._entry(view, "X location", "0")
+        self.y_location = self._entry(view, "Y location", "0")
+        row = ttk.Frame(view)
+        row.pack(fill="x", pady=(5, 0))
+        ttk.Button(row, text="Extract lines", command=self.extract).pack(side="left", fill="x", expand=True)
+        ttk.Button(row, text="Plot", command=self.plot_current).pack(side="left", fill="x", expand=True, padx=(5, 0))
+        ttk.Button(view, text="Integrate over X", command=lambda: self.integrate("x")).pack(fill="x", pady=(5, 0))
+        ttk.Button(view, text="Integrate over Y", command=lambda: self.integrate("y")).pack(fill="x", pady=(5, 0))
+
+        analysis = self._section(analysis_column, "Analysis")
+        coordinates = ttk.LabelFrame(analysis, text="Coordinate grid", padding=6)
+        coordinates.pack(fill="x", pady=(0, 7))
+        ttk.Button(coordinates, text="Resample to uniform spacing", command=self.resample_uniform).grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 5))
+        self.profile_pixel_size = tk.StringVar(value="")
+        ttk.Label(coordinates, text="Pixel size").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Entry(coordinates, textvariable=self.profile_pixel_size, width=12).grid(row=1, column=1, sticky="ew", padx=4, pady=2)
+        ttk.Button(coordinates, text="Assign", command=lambda: self._run(self.assign_selected_pixel_size)).grid(row=1, column=2, sticky="ew", pady=2)
+        self.profile_pixel_unit = tk.StringVar(value="Pixel size uses profile coordinate unit")
+        ttk.Label(coordinates, textvariable=self.profile_pixel_unit, wraplength=245).grid(row=2, column=0, columnspan=3, sticky="w", pady=(2, 4))
+        ttk.Button(coordinates, text="Centralize coordinates", command=lambda: self._run(self.centralize_selected_profile)).grid(row=3, column=0, columnspan=3, sticky="ew")
+        coordinates.columnconfigure(1, weight=1)
         crop = ttk.LabelFrame(analysis, text="Crop profile", padding=6)
         crop.pack(fill="x", pady=(0, 7))
         self.crop_range_min = tk.StringVar(value="")
@@ -317,7 +332,6 @@ class MirrorSuiteApp(tk.Tk):
         ttk.Entry(polynomial, textvariable=self.fit_polynomial_orders, width=10).pack(side="left", fill="x", expand=True, padx=5)
         ttk.Button(polynomial, text="Remove", command=lambda: self._run(self.remove_profile_polynomials)).pack(side="right")
         ttk.Button(analysis, text="RMS height & slope", command=self.analyze).pack(fill="x")
-        ttk.Button(analysis, text="Resample to uniform spacing", command=self.resample_uniform).pack(fill="x", pady=(5, 0))
         ttk.Button(analysis, text="Calculate PSD", command=self.make_psd).pack(fill="x", pady=(5, 0))
         ttk.Button(analysis, text="Fit log(PSD) slope", command=self.fit_psd).pack(fill="x", pady=(5, 0))
         ttk.Button(analysis, text="Strehl ratio…", command=self.strehl_dialog).pack(fill="x", pady=(5, 0))
@@ -362,6 +376,7 @@ class MirrorSuiteApp(tk.Tk):
             "fit_range_min": self.fit_range_min.get(),
             "fit_range_max": self.fit_range_max.get(),
             "fit_xc_limit_mm": self.fit_xc_limit.get(),
+            "profile_pixel_size": self.profile_pixel_size.get(),
             "polynomial_orders": self.fit_polynomial_orders.get(),
             "gaussian_sigma": self.gaussian_sigma.get(),
         }
@@ -381,6 +396,7 @@ class MirrorSuiteApp(tk.Tk):
             self.fit_range_min.set(str(config["fit_range_min"]))
             self.fit_range_max.set(str(config["fit_range_max"]))
             self.fit_xc_limit.set(str(config["fit_xc_limit_mm"]))
+            self.profile_pixel_size.set(str(config["profile_pixel_size"]))
             self.fit_polynomial_orders.set(str(config["polynomial_orders"]))
             self.gaussian_sigma.delete(0, "end")
             self.gaussian_sigma.insert(0, str(config["gaussian_sigma"]))
@@ -405,6 +421,7 @@ class MirrorSuiteApp(tk.Tk):
         self.fit_range_min.set(str(values["fit_range_min"]))
         self.fit_range_max.set(str(values["fit_range_max"]))
         self.fit_xc_limit.set(str(values["fit_xc_limit_mm"]))
+        self.profile_pixel_size.set(str(values["profile_pixel_size"]))
         self.fit_polynomial_orders.set(str(values["polynomial_orders"]))
         self.gaussian_sigma.delete(0, "end")
         self.gaussian_sigma.insert(0, str(values["gaussian_sigma"]))
@@ -1023,10 +1040,11 @@ class MirrorSuiteApp(tk.Tk):
         path = filedialog.askopenfilename(
             title="Load profile or surface",
             filetypes=[
-                ("Supported data", "*.csv *.txt *.dat *.tsv *.xlsx *.h5 *.hdf5 *.hdf"),
+                ("Supported data", "*.csv *.txt *.dat *.tsv *.xlsx *.h5 *.hdf5 *.hdf *.tif *.tiff"),
                 ("Excel workbooks", "*.xlsx"),
                 ("Text data", "*.csv *.txt *.dat *.tsv"),
                 ("HDF data", "*.h5 *.hdf5 *.hdf"),
+                ("TIFF images", "*.tif *.tiff"),
                 ("All files", "*.*"),
             ],
         )
@@ -1188,6 +1206,12 @@ class MirrorSuiteApp(tk.Tk):
                 self.crop_range_max.set(f"{dataset.coordinates[-1]:.9g}")
                 unit = dataset.coordinate_unit or "profile units"
                 self.crop_range_unit.set(f"Range endpoints in {unit}")
+                spacings = np.diff(dataset.coordinates)
+                if spacings.size and np.allclose(spacings, np.mean(spacings), rtol=1e-6, atol=np.finfo(float).eps * max(1.0, abs(float(np.mean(spacings))))):
+                    self.profile_pixel_size.set(f"{float(np.mean(spacings)):.9g}")
+                else:
+                    self.profile_pixel_size.set("")
+                self.profile_pixel_unit.set(f"Pixel size in {unit}")
         if hasattr(self, "sim_coordinate_unit"):
             is_simulation_profile = isinstance(dataset, Profile) and dataset.kind != "psd"
             self.sim_coordinate_unit.set(dataset.coordinate_unit if is_simulation_profile else "")
@@ -1237,6 +1261,20 @@ class MirrorSuiteApp(tk.Tk):
         self._add(cropped)
         self._save_analysis_configuration()
 
+    def assign_selected_pixel_size(self) -> None:
+        item = self._selected()
+        if not isinstance(item, Profile):
+            raise ValueError("Select a 1D profile")
+        reassigned = assign_profile_pixel_size(item, float(self.profile_pixel_size.get()))
+        self._add(reassigned)
+        self._save_analysis_configuration()
+
+    def centralize_selected_profile(self) -> None:
+        item = self._selected()
+        if not isinstance(item, Profile):
+            raise ValueError("Select a 1D profile")
+        self._add(centralize_profile_coordinates(item))
+
     def plot_current(self) -> None:
         def action() -> None:
             item = self._selected()
@@ -1244,7 +1282,7 @@ class MirrorSuiteApp(tk.Tk):
                 self.figure.delaxes(extra_axis)
             self.axis.clear()
             if isinstance(item, Surface):
-                mesh = self.axis.pcolormesh(item.y, item.x, item.z, shading="auto", cmap="viridis")
+                mesh = self.axis.pcolormesh(item.y, item.x, np.ma.masked_invalid(item.z), shading="auto", cmap="viridis")
                 self.axis.set(xlabel="Y", ylabel="X", title=item.name)
                 self.figure.colorbar(mesh, ax=self.axis, label="Height")
             else:

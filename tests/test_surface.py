@@ -4,11 +4,14 @@ import h5py
 import numpy as np
 import pytest
 from openpyxl import Workbook
+from PIL import Image
 
 from mirrorsuite.surface import (
     Profile,
     Surface,
+    assign_profile_pixel_size,
     calculate_psd,
+    centralize_profile_coordinates,
     crop_profile,
     extract_profiles,
     export_okona_height,
@@ -128,6 +131,60 @@ def test_load_hdf_surface(tmp_path: Path) -> None:
     loaded = load_dataset(path)
     assert isinstance(loaded, Surface)
     np.testing.assert_array_equal(loaded.z, [[1, 2], [3, 4], [5, 6]])
+
+
+def test_load_grayscale_tiff_surface(tmp_path: Path) -> None:
+    path = tmp_path / "surface.tif"
+    pixels = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.uint16)
+    Image.fromarray(pixels).save(path)
+    loaded = load_dataset(path)
+    assert isinstance(loaded, Surface)
+    np.testing.assert_array_equal(loaded.x, [0, 1])
+    np.testing.assert_array_equal(loaded.y, [0, 1, 2])
+    np.testing.assert_array_equal(loaded.z, pixels)
+    assert loaded.x_unit == "pixel"
+    assert loaded.y_unit == "pixel"
+    assert loaded.z_unit == "pixel value"
+
+
+def test_reject_color_tiff_surface(tmp_path: Path) -> None:
+    path = tmp_path / "color.tiff"
+    Image.fromarray(np.zeros((2, 3, 3), dtype=np.uint8)).save(path)
+    with pytest.raises(ValueError, match="Color TIFF"):
+        load_dataset(path)
+
+
+def test_load_float32_tiff_preserves_nan_mask(tmp_path: Path) -> None:
+    path = tmp_path / "float32.tiff"
+    pixels = np.array([[np.nan, 1.25], [np.inf, -np.inf]], dtype=np.float32)
+    Image.fromarray(pixels).save(path)
+    loaded = load_dataset(path)
+    assert isinstance(loaded, Surface)
+    assert loaded.z.dtype == np.float64
+    assert np.isnan(loaded.z[0, 0])
+    assert loaded.z[0, 1] == 1.25
+    assert np.isposinf(loaded.z[1, 0])
+
+
+def test_masked_surface_analysis_ignores_nonfinite_pixels() -> None:
+    surface = Surface(
+        np.arange(3.0),
+        np.arange(3.0),
+        np.array([[0.0, np.nan, 2.0], [1.0, 2.0, np.inf], [2.0, 3.0, 4.0]]),
+        "masked",
+        "mm",
+        "mm",
+        "nm",
+    )
+    along_x, along_y = extract_profiles(surface, 1.0, 1.0)
+    np.testing.assert_array_equal(along_x.values, [2.0, 3.0])
+    np.testing.assert_array_equal(along_y.values, [1.0, 2.0])
+    integrated_x = integrate_surface(surface, "x")
+    assert np.all(np.isfinite(integrated_x.values))
+    stats = surface_statistics(surface)
+    assert np.isfinite(stats["rms_height"])
+    assert np.isfinite(stats["rms_slope_x"])
+    assert np.isfinite(stats["rms_slope_y"])
 
 
 def test_load_hdf_surface_metadata_from_root_and_dataset_attributes(tmp_path: Path) -> None:
@@ -308,6 +365,29 @@ def test_uniform_resampling_preserves_range_count_and_metadata() -> None:
     assert result.coordinate_unit == "mm"
     assert result.value_unit == "nm"
     assert result.kind == "height"
+
+
+def test_assign_profile_pixel_size_preserves_values_and_start() -> None:
+    profile = Profile(np.array([2.0, 3.0, 4.0]), np.array([10.0, 20.0, 30.0]), "height", "mm", "nm", "height")
+    result = assign_profile_pixel_size(profile, 0.25)
+    np.testing.assert_array_equal(result.coordinates, [2.0, 2.25, 2.5])
+    np.testing.assert_array_equal(result.values, profile.values)
+    assert result.kind == "height"
+
+
+def test_assign_profile_pixel_size_rejects_nonuniform_coordinates() -> None:
+    profile = Profile(np.array([0.0, 1.0, 3.0]), np.arange(3.0))
+    with pytest.raises(ValueError, match="uniform"):
+        assign_profile_pixel_size(profile, 0.5)
+
+
+def test_centralize_profile_coordinates_preserves_spacing_and_values() -> None:
+    profile = Profile(np.array([2.0, 3.0, 4.0, 5.0]), np.arange(4.0), "slope", "mm", "µrad", "slope")
+    result = centralize_profile_coordinates(profile)
+    np.testing.assert_array_equal(result.coordinates, [-1.5, -0.5, 0.5, 1.5])
+    np.testing.assert_array_equal(np.diff(result.coordinates), np.diff(profile.coordinates))
+    np.testing.assert_array_equal(result.values, profile.values)
+    assert result.kind == "slope"
 
 
 def test_crop_profile_preserves_metadata_and_inclusive_range() -> None:

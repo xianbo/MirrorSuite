@@ -10,6 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
+from PIL import Image
 from scipy.integrate import cumulative_trapezoid, trapezoid
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import detrend
@@ -33,6 +34,7 @@ ANALYSIS_CONFIG_DEFAULTS = {
     "fit_xc_limit_mm": "2",
     "crop_range_min": "",
     "crop_range_max": "",
+    "profile_pixel_size": "",
     "polynomial_orders": "1,2,3",
     "gaussian_sigma": "1",
 }
@@ -151,8 +153,10 @@ class Surface:
             raise ValueError("Surface matrix shape must be (len(x), len(y))")
         if self.x.size < 2 or self.y.size < 2:
             raise ValueError("Surface axes must contain at least two points")
-        if not all(np.all(np.isfinite(item)) for item in (self.x, self.y, self.z)):
-            raise ValueError("Surface contains non-finite values")
+        if not np.all(np.isfinite(self.x)) or not np.all(np.isfinite(self.y)):
+            raise ValueError("Surface axes contain non-finite values")
+        if not np.any(np.isfinite(self.z)):
+            raise ValueError("Surface contains no finite pixel values")
         if np.any(np.diff(self.x) <= 0) or np.any(np.diff(self.y) <= 0):
             raise ValueError("Surface axes must be strictly increasing")
 
@@ -442,6 +446,25 @@ def _load_hdf_datasets(path: Path) -> List[Dataset]:
     return [_load_hdf_dataset(path)]
 
 
+def _load_tiff_surface(path: Path) -> Surface:
+    with Image.open(path) as image:
+        if getattr(image, "n_frames", 1) != 1:
+            raise ValueError("Multi-frame TIFF files are not supported; select a single 2D image")
+        array = np.asarray(image)
+    if array.ndim == 3:
+        if array.shape[2] in (3, 4):
+            raise ValueError("Color TIFF files are not supported; convert the image to grayscale first")
+        array = np.squeeze(array)
+    if array.ndim != 2:
+        raise ValueError("TIFF data must be a single 2D grayscale image")
+    if not np.issubdtype(array.dtype, np.number):
+        raise ValueError("TIFF image pixels must be numeric")
+    z = np.asarray(array, dtype=float)
+    x = np.arange(z.shape[0], dtype=float)
+    y = np.arange(z.shape[1], dtype=float)
+    return Surface(x, y, z, path.stem, "pixel", "pixel", "pixel value")
+
+
 def _safe_name(value: object, fallback: str) -> str:
     text = str(value).strip() if value is not None else ""
     return " ".join(text.split()) or fallback
@@ -600,6 +623,8 @@ def load_datasets(path: PathLike) -> List[Dataset]:
         return _load_hdf_datasets(source)
     if source.suffix.lower() in (".csv", ".txt", ".dat", ".tsv"):
         return _load_text_datasets(source)
+    if source.suffix.lower() in (".tif", ".tiff"):
+        return [_load_tiff_surface(source)]
     return [load_dataset(source)]
 
 
@@ -612,7 +637,9 @@ def load_dataset(path: PathLike) -> Dataset:
         return _load_excel_datasets(source)[0]
     if suffix in (".csv", ".txt", ".dat", ".tsv"):
         return _load_text_dataset(source)
-    raise ValueError("Supported file types are CSV, TXT, DAT, TSV, XLSX, H5, HDF5, and HDF")
+    if suffix in (".tif", ".tiff"):
+        return _load_tiff_surface(source)
+    raise ValueError("Supported file types are CSV, TXT, DAT, TSV, XLSX, H5, HDF5, HDF, TIF, and TIFF")
 
 
 def read_surface(path: PathLike) -> Surface:
@@ -743,9 +770,25 @@ def export_okona_psd(profile: Profile, path: PathLike) -> None:
 def extract_profiles(surface: Surface, x_location: float, y_location: float) -> Tuple[Profile, Profile]:
     x_index = int(np.abs(surface.x - x_location).argmin())
     y_index = int(np.abs(surface.y - y_location).argmin())
-    along_x = Profile(surface.x.copy(), surface.z[:, y_index].copy(), f"{surface.name}_x", surface.x_unit, surface.z_unit)
-    along_y = Profile(surface.y.copy(), surface.z[x_index, :].copy(), f"{surface.name}_y", surface.y_unit, surface.z_unit)
+    x_values = surface.z[:, y_index]
+    y_values = surface.z[x_index, :]
+    x_valid = np.isfinite(x_values)
+    y_valid = np.isfinite(y_values)
+    if np.count_nonzero(x_valid) < 2 or np.count_nonzero(y_valid) < 2:
+        raise ValueError("Selected surface cuts need at least two finite pixels in each direction")
+    along_x = Profile(surface.x[x_valid].copy(), x_values[x_valid].copy(), f"{surface.name}_x", surface.x_unit, surface.z_unit)
+    along_y = Profile(surface.y[y_valid].copy(), y_values[y_valid].copy(), f"{surface.name}_y", surface.y_unit, surface.z_unit)
     return along_x, along_y
+
+
+def _nan_segment_trapezoid(values: FloatArray, coordinates: FloatArray, axis: int) -> FloatArray:
+    moved = np.moveaxis(np.asarray(values, dtype=float), axis, 0)
+    valid_pairs = np.isfinite(moved[:-1]) & np.isfinite(moved[1:])
+    widths = np.diff(coordinates).reshape((-1,) + (1,) * (moved.ndim - 1))
+    contributions = np.where(valid_pairs, 0.5 * (moved[:-1] + moved[1:]) * widths, 0.0)
+    pair_counts = np.sum(valid_pairs, axis=0)
+    integrated = np.sum(contributions, axis=0)
+    return np.where(pair_counts > 0, integrated, np.nan)
 
 
 def integrate_surface(surface: Surface, axis: str, compatibility: str = "physical") -> Profile:
@@ -757,14 +800,22 @@ def integrate_surface(surface: Surface, axis: str, compatibility: str = "physica
         if compatibility == "igor_source":
             values = np.sum(surface.z, axis=0) * (surface.x[-1] - surface.x[0])
             return Profile(surface.y.copy(), values, f"{surface.name}_integral_x", coordinate_unit, value_unit)
-        return Profile(surface.y.copy(), trapezoid(surface.z, surface.x, axis=0), f"{surface.name}_integral_x", coordinate_unit, value_unit)
+        values = _nan_segment_trapezoid(surface.z, surface.x, axis=0) if not np.all(np.isfinite(surface.z)) else trapezoid(surface.z, surface.x, axis=0)
+        valid = np.isfinite(values)
+        if np.count_nonzero(valid) < 2:
+            raise ValueError("Integrated surface needs at least two finite output values")
+        return Profile(surface.y[valid].copy(), values[valid], f"{surface.name}_integral_x", coordinate_unit, value_unit)
     if axis == "y":
         coordinate_unit = surface.x_unit
         value_unit = _product_unit(surface.z_unit, surface.y_unit)
         if compatibility == "igor_source":
             values = np.sum(surface.z, axis=1) * (surface.y[-1] - surface.y[0])
             return Profile(surface.x.copy(), values, f"{surface.name}_integral_y", coordinate_unit, value_unit)
-        return Profile(surface.x.copy(), trapezoid(surface.z, surface.y, axis=1), f"{surface.name}_integral_y", coordinate_unit, value_unit)
+        values = _nan_segment_trapezoid(surface.z, surface.y, axis=1) if not np.all(np.isfinite(surface.z)) else trapezoid(surface.z, surface.y, axis=1)
+        valid = np.isfinite(values)
+        if np.count_nonzero(valid) < 2:
+            raise ValueError("Integrated surface needs at least two finite output values")
+        return Profile(surface.x[valid].copy(), values[valid], f"{surface.name}_integral_y", coordinate_unit, value_unit)
     raise ValueError("axis must be 'x' or 'y'")
 
 
@@ -819,6 +870,23 @@ def resample_uniform_profile(profile: Profile) -> Profile:
         profile.source_coordinate_unit,
         profile.source_value_unit,
     )
+
+
+def assign_profile_pixel_size(profile: Profile, pixel_size: float) -> Profile:
+    spacing = float(pixel_size)
+    if not np.isfinite(spacing) or spacing <= 0:
+        raise ValueError("Pixel size must be a positive finite value")
+    current_spacings = np.diff(profile.coordinates)
+    mean_spacing = float(np.mean(current_spacings))
+    if not np.allclose(current_spacings, mean_spacing, rtol=1e-6, atol=np.finfo(float).eps * max(1.0, abs(mean_spacing))):
+        raise ValueError("Pixel-size assignment requires uniform coordinates; resample the profile first")
+    coordinates = profile.coordinates[0] + np.arange(profile.coordinates.size, dtype=float) * spacing
+    return Profile(coordinates, profile.values.copy(), f"{profile.name}_pixel_{spacing:g}", profile.coordinate_unit, profile.value_unit, profile.kind, profile.source_kind, profile.source_coordinate_unit, profile.source_value_unit)
+
+
+def centralize_profile_coordinates(profile: Profile) -> Profile:
+    midpoint = 0.5 * (profile.coordinates[0] + profile.coordinates[-1])
+    return Profile(profile.coordinates - midpoint, profile.values.copy(), f"{profile.name}_centered", profile.coordinate_unit, profile.value_unit, profile.kind, profile.source_kind, profile.source_coordinate_unit, profile.source_value_unit)
 
 
 def crop_profile(profile: Profile, range_min: float, range_max: float) -> Profile:
@@ -921,12 +989,24 @@ def surface_statistics(surface: Surface) -> dict:
     z_factor = _LENGTH_FACTORS.get(surface.z_unit.strip().lower())
     x_scale = z_factor / x_factor if z_factor is not None and x_factor is not None else 1.0
     y_scale = z_factor / y_factor if z_factor is not None and y_factor is not None else 1.0
-    x_slopes = [rms_slope(Profile(surface.x, surface.z[:, index])) * x_scale for index in range(surface.y.size)]
-    y_slopes = [rms_slope(Profile(surface.y, surface.z[index, :])) * y_scale for index in range(surface.x.size)]
+    x_slopes = []
+    for index in range(surface.y.size):
+        values = surface.z[:, index]
+        valid = np.isfinite(values)
+        if np.count_nonzero(valid) >= 2:
+            x_slopes.append(rms_slope(Profile(surface.x[valid], values[valid])) * x_scale)
+    y_slopes = []
+    for index in range(surface.x.size):
+        values = surface.z[index, :]
+        valid = np.isfinite(values)
+        if np.count_nonzero(valid) >= 2:
+            y_slopes.append(rms_slope(Profile(surface.y[valid], values[valid])) * y_scale)
+    if not x_slopes or not y_slopes:
+        raise ValueError("Surface needs finite data along both axes for slope statistics")
     x_slope_unit = "rad" if z_factor is not None and x_factor is not None else _ratio_unit(surface.z_unit, surface.x_unit)
     y_slope_unit = "rad" if z_factor is not None and y_factor is not None else _ratio_unit(surface.z_unit, surface.y_unit)
     return {
-        "rms_height": float(np.std(surface.z)),
+        "rms_height": float(np.std(surface.z[np.isfinite(surface.z)])),
         "rms_slope_x": float(np.mean(x_slopes)),
         "rms_slope_y": float(np.mean(y_slopes)),
         "rms_height_unit": surface.z_unit,
