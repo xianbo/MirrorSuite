@@ -16,7 +16,10 @@ from .surface import (
     Profile,
     Surface,
     calculate_psd,
+    crop_profile,
     extract_profiles,
+    export_okona_height,
+    export_okona_psd,
     gaussian_smooth_profile,
     height_to_slope_profile,
     integrate_surface,
@@ -247,7 +250,7 @@ class MirrorSuiteApp(tk.Tk):
         self.profile_coordinate_unit = tk.StringVar(value="")
         self.profile_value_unit = tk.StringVar(value="")
         ttk.Label(metadata, text="Profile type").grid(row=0, column=0, sticky="w", pady=2)
-        ttk.Combobox(metadata, textvariable=self.profile_type, values=("height", "slope", "profile"), state="readonly", width=11).grid(row=0, column=1, sticky="ew", pady=2)
+        ttk.Combobox(metadata, textvariable=self.profile_type, values=("height", "slope", "profile", "psd"), state="readonly", width=11).grid(row=0, column=1, sticky="ew", pady=2)
         ttk.Label(metadata, text="Coordinate unit").grid(row=1, column=0, sticky="w", pady=2)
         ttk.Entry(metadata, textvariable=self.profile_coordinate_unit, width=12).grid(row=1, column=1, sticky="ew", pady=2)
         ttk.Label(metadata, text="Value unit").grid(row=2, column=0, sticky="w", pady=2)
@@ -258,6 +261,18 @@ class MirrorSuiteApp(tk.Tk):
         conversion.pack(fill="x", pady=(0, 7))
         ttk.Button(conversion, text="Height → slope", command=self.height_to_slope).pack(side="left", fill="x", expand=True)
         ttk.Button(conversion, text="Slope → height", command=self.slope_to_height).pack(side="left", fill="x", expand=True, padx=(5, 0))
+        crop = ttk.LabelFrame(analysis, text="Crop profile", padding=6)
+        crop.pack(fill="x", pady=(0, 7))
+        self.crop_range_min = tk.StringVar(value="")
+        self.crop_range_max = tk.StringVar(value="")
+        ttk.Label(crop, text="Range start").grid(row=0, column=0, sticky="w", pady=2)
+        ttk.Entry(crop, textvariable=self.crop_range_min, width=12).grid(row=0, column=1, sticky="ew", padx=4, pady=2)
+        ttk.Label(crop, text="Range end").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Entry(crop, textvariable=self.crop_range_max, width=12).grid(row=1, column=1, sticky="ew", padx=4, pady=2)
+        self.crop_range_unit = tk.StringVar(value="Range uses profile coordinate unit")
+        ttk.Label(crop, textvariable=self.crop_range_unit, wraplength=245).grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 4))
+        ttk.Button(crop, text="Crop profile", command=lambda: self._run(self.crop_selected_profile)).grid(row=3, column=0, columnspan=2, sticky="ew")
+        crop.columnconfigure(1, weight=1)
         ellipse = ttk.LabelFrame(analysis, text="Ellipse fit", padding=6)
         ellipse.pack(fill="x", pady=(0, 7))
         self.fit_p = tk.StringVar(value="30")
@@ -313,6 +328,9 @@ class MirrorSuiteApp(tk.Tk):
         ttk.Button(creation, text="Create 1D profile…", command=lambda: self.synthesis_dialog(None)).pack(fill="x")
         ttk.Button(creation, text="Create 2D varying in X…", command=lambda: self.synthesis_dialog("x")).pack(fill="x", pady=(5, 0))
         ttk.Button(creation, text="Create 2D varying in Y…", command=lambda: self.synthesis_dialog("y")).pack(fill="x", pady=(5, 0))
+        okona = self._section(primary, "OKONA export")
+        ttk.Button(okona, text="Export selected height profile…", command=lambda: self._run(self.export_selected_okona_height)).pack(fill="x")
+        ttk.Button(okona, text="Export selected PSD…", command=lambda: self._run(self.export_selected_okona_psd)).pack(fill="x", pady=(5, 0))
 
     def _entry(self, parent: ttk.Frame, label: str, default: str) -> ttk.Entry:
         row = ttk.Frame(parent)
@@ -1114,7 +1132,7 @@ class MirrorSuiteApp(tk.Tk):
     def _sync_simulation_units(self, dataset: Dataset) -> None:
         if hasattr(self, "profile_type"):
             is_profile = isinstance(dataset, Profile)
-            self.profile_type.set(dataset.kind if is_profile and dataset.kind in ("height", "slope", "profile") else "profile")
+            self.profile_type.set(dataset.kind if is_profile and dataset.kind in ("height", "slope", "profile", "psd") else "profile")
             self.profile_coordinate_unit.set(dataset.coordinate_unit if is_profile else "")
             self.profile_value_unit.set(dataset.value_unit if is_profile else "")
         if isinstance(dataset, Profile) and hasattr(self, "profile_type"):
@@ -1123,6 +1141,11 @@ class MirrorSuiteApp(tk.Tk):
                 self.fit_range_max.set(f"{dataset.coordinates[-1]:.9g}")
                 unit = dataset.coordinate_unit or "profile units"
                 self.fit_range_unit.set(f"Range endpoints in {unit}")
+            if dataset.kind != "psd":
+                self.crop_range_min.set(f"{dataset.coordinates[0]:.9g}")
+                self.crop_range_max.set(f"{dataset.coordinates[-1]:.9g}")
+                unit = dataset.coordinate_unit or "profile units"
+                self.crop_range_unit.set(f"Range endpoints in {unit}")
         if hasattr(self, "sim_coordinate_unit"):
             is_simulation_profile = isinstance(dataset, Profile) and dataset.kind != "psd"
             self.sim_coordinate_unit.set(dataset.coordinate_unit if is_simulation_profile else "")
@@ -1133,8 +1156,8 @@ class MirrorSuiteApp(tk.Tk):
     def apply_profile_metadata(self) -> None:
         def action() -> None:
             item = self._selected()
-            if not isinstance(item, Profile) or item.kind == "psd":
-                raise ValueError("Select a non-PSD 1D profile")
+            if not isinstance(item, Profile):
+                raise ValueError("Select a 1D profile")
             coordinate_unit = self.profile_coordinate_unit.get().strip()
             value_unit = self.profile_value_unit.get().strip()
             if not coordinate_unit or not value_unit:
@@ -1147,6 +1170,30 @@ class MirrorSuiteApp(tk.Tk):
             self.status.set(f"Updated metadata for {item.name}")
             self._save_analysis_configuration()
         self._run(action)
+
+    def export_selected_okona_height(self) -> None:
+        item = self._selected()
+        if not isinstance(item, Profile) or item.kind != "height":
+            raise ValueError("Select a profile tagged as height")
+        path = filedialog.asksaveasfilename(title="Export OKONA height profile", defaultextension=".txt", filetypes=[("Text data", "*.txt")], initialfile=f"{item.name}_okona.txt")
+        if path:
+            self._run(lambda: export_okona_height(item, path))
+
+    def export_selected_okona_psd(self) -> None:
+        item = self._selected()
+        if not isinstance(item, Profile) or item.kind != "psd":
+            raise ValueError("Select a profile tagged as psd")
+        path = filedialog.asksaveasfilename(title="Export OKONA PSD", defaultextension=".txt", filetypes=[("Text data", "*.txt")], initialfile=f"{item.name}_okona.txt")
+        if path:
+            self._run(lambda: export_okona_psd(item, path))
+
+    def crop_selected_profile(self) -> None:
+        item = self._selected()
+        if not isinstance(item, Profile):
+            raise ValueError("Select a 1D profile to crop")
+        cropped = crop_profile(item, float(self.crop_range_min.get()), float(self.crop_range_max.get()))
+        self._add(cropped)
+        self._save_analysis_configuration()
 
     def plot_current(self) -> None:
         def action() -> None:

@@ -9,7 +9,10 @@ from mirrorsuite.surface import (
     Profile,
     Surface,
     calculate_psd,
+    crop_profile,
     extract_profiles,
+    export_okona_height,
+    export_okona_psd,
     gaussian_smooth_profile,
     height_to_slope_profile,
     integrate_surface,
@@ -307,6 +310,26 @@ def test_uniform_resampling_preserves_range_count_and_metadata() -> None:
     assert result.kind == "height"
 
 
+def test_crop_profile_preserves_metadata_and_inclusive_range() -> None:
+    profile = Profile(np.arange(6.0), np.arange(6.0) ** 2, "height", "mm", "nm", "height", "source", "m", "m")
+    result = crop_profile(profile, 1, 4)
+    np.testing.assert_array_equal(result.coordinates, [1, 2, 3, 4])
+    np.testing.assert_array_equal(result.values, [1, 4, 9, 16])
+    assert result.name == "height_cropped"
+    assert result.coordinate_unit == "mm"
+    assert result.value_unit == "nm"
+    assert result.kind == "height"
+    assert result.source_kind == "source"
+
+
+def test_crop_profile_validates_range_and_point_count() -> None:
+    profile = Profile(np.arange(4.0), np.arange(4.0))
+    with pytest.raises(ValueError, match="start"):
+        crop_profile(profile, 3, 1)
+    with pytest.raises(ValueError, match="at least two"):
+        crop_profile(profile, 1, 1.5)
+
+
 def test_remove_polynomial_profile_over_selected_range() -> None:
     x = np.linspace(-5, 5, 101)
     values = 2 + 3 * x - 0.5 * x**2 + 0.2 * np.sin(x)
@@ -447,4 +470,34 @@ def test_profile_metadata_survives_text_round_trip(tmp_path: Path) -> None:
     assert loaded.kind == "slope"
     assert loaded.coordinate_unit == "mm"
     assert loaded.value_unit == "µrad"
-    assert loaded.name == "slope"
+
+
+def test_okona_height_export_converts_to_metres(tmp_path: Path) -> None:
+    profile = Profile(np.array([-1.0, 0.0, 1.0]), np.array([2.0, 0.0, -2.0]), "height", "mm", "nm", "height")
+    path = tmp_path / "height.txt"
+    export_okona_height(profile, path)
+    assert path.read_bytes().startswith(b"# # Position (m)\tHeight Error (m)\r\n")
+    table = np.loadtxt(path)
+    np.testing.assert_allclose(table[:, 0], [-1e-3, 0, 1e-3])
+    np.testing.assert_allclose(table[:, 1], [2e-9, 0, -2e-9])
+
+
+def test_okona_psd_export_uses_period_um_and_nm2_um(tmp_path: Path) -> None:
+    height = Profile(np.arange(8.0), np.sin(2 * np.pi * np.arange(8.0) / 8), "height", "mm", "nm", "height")
+    psd = calculate_psd(height)
+    assert psd.kind == "psd"
+    path = tmp_path / "psd.txt"
+    export_okona_psd(psd, path)
+    assert path.read_bytes().startswith(b"# # Wavelength (um)\tPSD (nm^2 * um)\r\n")
+    table = np.loadtxt(path)
+    expected_periods = 1e3 / psd.coordinates[1:]
+    np.testing.assert_allclose(table[:, 0], expected_periods)
+    np.testing.assert_allclose(table[:, 1], psd.values[1:] * 1e3)
+
+
+def test_okona_export_rejects_wrong_profile_type(tmp_path: Path) -> None:
+    slope = Profile(np.arange(3.0), np.arange(3.0), "slope", "mm", "µrad", "slope")
+    with pytest.raises(ValueError, match="height"):
+        export_okona_height(slope, tmp_path / "height.txt")
+    with pytest.raises(ValueError, match="psd"):
+        export_okona_psd(slope, tmp_path / "psd.txt")

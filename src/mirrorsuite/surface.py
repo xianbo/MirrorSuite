@@ -31,6 +31,8 @@ ANALYSIS_CONFIG_DEFAULTS = {
     "fit_range_min": "",
     "fit_range_max": "",
     "fit_xc_limit_mm": "2",
+    "crop_range_min": "",
+    "crop_range_max": "",
     "polynomial_orders": "1,2,3",
     "gaussian_sigma": "1",
 }
@@ -73,7 +75,7 @@ def load_analysis_config(path: PathLike) -> dict:
     for key in config:
         if key in content:
             config[key] = content[key]
-    if config["profile_type"] not in ("height", "slope", "profile"):
+    if config["profile_type"] not in ("height", "slope", "profile", "psd"):
         raise ValueError("Invalid profile type in analysis configuration")
     for key in ("fit_p", "fit_q", "fit_theta", "fit_xc_limit_mm", "gaussian_sigma"):
         if not np.isfinite(float(config[key])):
@@ -703,6 +705,41 @@ def write_profile(profile: Profile, path: PathLike) -> None:
     np.savetxt(path, np.column_stack((profile.coordinates, profile.values)), fmt="%.9e", header=f"mirrorsuite: {metadata}", encoding="utf-8")
 
 
+def export_okona_height(profile: Profile, path: PathLike) -> None:
+    if profile.kind != "height":
+        raise ValueError("OKONA height export requires a profile tagged as height")
+    coordinate_factor = _conversion_factor(profile.coordinate_unit, _LENGTH_FACTORS, "coordinate")
+    height_factor = _conversion_factor(profile.value_unit, _LENGTH_FACTORS, "height")
+    coordinates_m = profile.coordinates * coordinate_factor
+    heights_m = profile.values * height_factor
+    destination = Path(path)
+    with destination.open("w", encoding="utf-8", newline="") as stream:
+        stream.write("# # Position (m)\tHeight Error (m)\r\n")
+        for coordinate, height in zip(coordinates_m, heights_m):
+            stream.write(f"{coordinate:.9e}\t{height:.9e}\r\n")
+
+
+def export_okona_psd(profile: Profile, path: PathLike) -> None:
+    if profile.kind != "psd":
+        raise ValueError("OKONA PSD export requires a profile tagged as psd")
+    if profile.source_kind != "height":
+        raise ValueError("OKONA PSD export requires a PSD calculated from a height profile")
+    coordinate_factor = _conversion_factor(profile.source_coordinate_unit, _LENGTH_FACTORS, "source coordinate")
+    height_factor = _conversion_factor(profile.source_value_unit, _LENGTH_FACTORS, "source height")
+    valid = (profile.coordinates > 0) & np.isfinite(profile.coordinates) & np.isfinite(profile.values)
+    if np.count_nonzero(valid) < 1:
+        raise ValueError("PSD contains no positive spatial frequencies")
+    frequencies = profile.coordinates[valid]
+    wavelengths_um = coordinate_factor * 1e6 / frequencies
+    psd_nm2_um = profile.values[valid] * (height_factor / 1e-9) ** 2 * (coordinate_factor / 1e-6)
+    order = np.argsort(wavelengths_um)[::-1]
+    destination = Path(path)
+    with destination.open("w", encoding="utf-8", newline="") as stream:
+        stream.write("# # Wavelength (um)\tPSD (nm^2 * um)\r\n")
+        for wavelength, psd_value in zip(wavelengths_um[order], psd_nm2_um[order]):
+            stream.write(f"{wavelength:.9e}\t{psd_value:.9e}\r\n")
+
+
 def extract_profiles(surface: Surface, x_location: float, y_location: float) -> Tuple[Profile, Profile]:
     x_index = int(np.abs(surface.x - x_location).argmin())
     y_index = int(np.abs(surface.y - y_location).argmin())
@@ -775,6 +812,29 @@ def resample_uniform_profile(profile: Profile) -> Profile:
         coordinates,
         values,
         f"{profile.name}_uniform",
+        profile.coordinate_unit,
+        profile.value_unit,
+        profile.kind,
+        profile.source_kind,
+        profile.source_coordinate_unit,
+        profile.source_value_unit,
+    )
+
+
+def crop_profile(profile: Profile, range_min: float, range_max: float) -> Profile:
+    low = float(range_min)
+    high = float(range_max)
+    if not np.isfinite(low) or not np.isfinite(high):
+        raise ValueError("Crop range values must be finite")
+    if low >= high:
+        raise ValueError("Crop range start must be smaller than its end")
+    mask = (profile.coordinates >= low) & (profile.coordinates <= high)
+    if np.count_nonzero(mask) < 2:
+        raise ValueError("Crop range must contain at least two profile points")
+    return Profile(
+        profile.coordinates[mask].copy(),
+        profile.values[mask].copy(),
+        f"{profile.name}_cropped",
         profile.coordinate_unit,
         profile.value_unit,
         profile.kind,
