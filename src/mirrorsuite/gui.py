@@ -137,6 +137,13 @@ class MirrorSuiteApp(tk.Tk):
         controls = self._scrollable_panel(controls_host, padding=8)
         simulation_inputs = self._scrollable_panel(simulation_host, padding=(8, 0, 6, 0))
         self._build_controls(controls)
+        plot_header = ttk.Frame(plots)
+        plot_header.pack(fill="x", pady=(0, 4))
+        ttk.Label(plot_header, text="Profile / Surface", style="Title.TLabel").pack(side="left")
+        self.plot_x_log = tk.BooleanVar(value=False)
+        self.plot_y_log = tk.BooleanVar(value=False)
+        ttk.Checkbutton(plot_header, text="X log", variable=self.plot_x_log, command=self.plot_current).pack(side="right")
+        ttk.Checkbutton(plot_header, text="Y log", variable=self.plot_y_log, command=self.plot_current).pack(side="right", padx=(0, 6))
         self.figure, self.axis = plt.subplots(figsize=(8, 6), constrained_layout=True)
         self.canvas = FigureCanvasTkAgg(self.figure, master=plots)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
@@ -541,6 +548,10 @@ class MirrorSuiteApp(tk.Tk):
         ttk.Label(result_header, text="Simulation Results", style="Title.TLabel").pack(side="left")
         self.save_simulation_button = ttk.Button(result_header, text="Save calculated profiles…", command=self.save_calculated_profiles, state="disabled")
         self.save_simulation_button.pack(side="right")
+        self.simulation_x_log = tk.BooleanVar(value=False)
+        self.simulation_y_log = tk.BooleanVar(value=False)
+        ttk.Checkbutton(result_header, text="X log", variable=self.simulation_x_log, command=self._apply_simulation_axis_scales).pack(side="right", padx=(0, 6))
+        ttk.Checkbutton(result_header, text="Y log", variable=self.simulation_y_log, command=self._apply_simulation_axis_scales).pack(side="right", padx=(0, 6))
         self.simulation_figure, self.simulation_axis = plt.subplots(figsize=(5, 5), constrained_layout=True)
         self.simulation_canvas = FigureCanvasTkAgg(self.simulation_figure, master=results)
         self.simulation_canvas.get_tk_widget().pack(fill="both", expand=True)
@@ -548,6 +559,33 @@ class MirrorSuiteApp(tk.Tk):
         self._restore_last_simulation_configuration()
         for variable in self._simulation_variables().values():
             variable.trace_add("write", self._simulation_input_changed)
+
+    @staticmethod
+    def _set_axis_scales(axis, x_log: bool, y_log: bool) -> None:
+        axis.set_xscale("log" if x_log else "linear")
+        axis.set_yscale("log" if y_log else "linear")
+
+    @staticmethod
+    def _axis_scale_mask(x_values, y_values, x_log: bool, y_log: bool):
+        mask = np.ones(np.asarray(x_values).shape, dtype=bool)
+        if x_log:
+            mask &= np.asarray(x_values) > 0
+        if y_log:
+            mask &= np.asarray(y_values) > 0
+        return mask
+
+    def _set_main_plot_defaults(self, dataset: Dataset) -> None:
+        is_psd = isinstance(dataset, Profile) and dataset.kind == "psd"
+        self.plot_x_log.set(is_psd)
+        self.plot_y_log.set(is_psd)
+
+    def _apply_main_axis_scales(self) -> None:
+        self._set_axis_scales(self.axis, self.plot_x_log.get(), self.plot_y_log.get())
+        self.canvas.draw_idle()
+
+    def _apply_simulation_axis_scales(self) -> None:
+        self._set_axis_scales(self.simulation_axis, self.simulation_x_log.get(), self.simulation_y_log.get())
+        self.simulation_canvas.draw_idle()
 
     def _simulation_choice(self, parent: ttk.Frame, label: str, variable: tk.StringVar, choices) -> ttk.Combobox:
         row = ttk.Frame(parent)
@@ -790,6 +828,7 @@ class MirrorSuiteApp(tk.Tk):
         self.simulation_axis.set(xlabel="Image-plane position (µm)", ylabel="Normalized intensity", title=f"{result.method}: {titles[comparison_mode]}")
         self.simulation_axis.grid(True, alpha=0.25)
         self.simulation_axis.legend()
+        self._set_axis_scales(self.simulation_axis, self.simulation_x_log.get(), self.simulation_y_log.get())
         self.simulation_canvas.draw_idle()
         expected = f"\nExpected ideal σ = source σ × q/p: {result.expected_ideal_sigma_um:.4g} µm" if result.method == "Ray mapping" else ""
         peak_ratio = f"\nPhysical error/ideal peak ratio: {result.peak_intensity_ratio:.4g}"
@@ -842,6 +881,7 @@ class MirrorSuiteApp(tk.Tk):
             self.current = name
             self.current_name.set(name)
             self._sync_simulation_units(dataset)
+            self._set_main_plot_defaults(dataset)
             self.plot_current()
         return name
 
@@ -1121,7 +1161,9 @@ class MirrorSuiteApp(tk.Tk):
         self._clear_ellipse_fit_state()
         self.current = self.selector.get()
         self.current_name.set(self.current)
-        self._sync_simulation_units(self._selected())
+        selected = self._selected()
+        self._sync_simulation_units(selected)
+        self._set_main_plot_defaults(selected)
         self.plot_current()
 
     def _clear_ellipse_fit_state(self) -> None:
@@ -1206,14 +1248,16 @@ class MirrorSuiteApp(tk.Tk):
                 self.axis.set(xlabel="Y", ylabel="X", title=item.name)
                 self.figure.colorbar(mesh, ax=self.axis, label="Height")
             else:
+                visible = self._axis_scale_mask(item.coordinates, item.values, self.plot_x_log.get(), self.plot_y_log.get())
+                if np.count_nonzero(visible) < 2:
+                    raise ValueError("Selected log scale requires at least two positive data points")
                 if item.kind == "psd":
-                    visible = (item.coordinates > 0) & (item.values > 0)
-                    self.axis.loglog(item.coordinates[visible], item.values[visible], linewidth=1.4)
+                    self.axis.plot(item.coordinates[visible], item.values[visible], linewidth=1.4)
                     x_label = "Spatial frequency" + (f" ({item.coordinate_unit})" if item.coordinate_unit else "")
                     quantity = item.source_kind.capitalize() if item.source_kind in ("height", "slope") else ""
                     y_label = f"{quantity + ' ' if quantity else ''}PSD" + (f" ({item.value_unit})" if item.value_unit else "")
                 else:
-                    self.axis.plot(item.coordinates, item.values, linewidth=1.4)
+                    self.axis.plot(item.coordinates[visible], item.values[visible], linewidth=1.4)
                     if self.ellipse_fit_result is not None and self.current == self.ellipse_fit_source_name:
                         result = self.ellipse_fit_result
                         visible = (result.fitted_profile.coordinates >= result.range_min) & (result.fitted_profile.coordinates <= result.range_max)
@@ -1229,6 +1273,7 @@ class MirrorSuiteApp(tk.Tk):
                         y_label = quantity + (f" ({item.value_unit})" if item.value_unit else "")
                 self.axis.set(xlabel=x_label, ylabel=y_label, title=item.name)
                 self.axis.grid(True, alpha=0.25)
+            self._set_axis_scales(self.axis, self.plot_x_log.get(), self.plot_y_log.get())
             self.canvas.draw_idle()
             self.status.set(f"Viewing {item.name}")
         self._run(action)

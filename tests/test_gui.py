@@ -56,3 +56,12 @@ def test_background_dataset_load_workflow(tmp_path) -> None:
     assert datasets[0].name == "height"
     assert datasets[0].coordinate_unit == "mm"
     assert progress == [0.05, 1.0]
+
+
+def test_axis_scale_mask_filters_only_requested_nonpositive_values() -> None:
+    x = np.array([-1.0, 0.0, 1.0, 2.0])
+    y = np.array([1.0, 2.0, 0.0, 3.0])
+    np.testing.assert_array_equal(MirrorSuiteApp._axis_scale_mask(x, y, False, False), [True, True, True, True])
+    np.testing.assert_array_equal(MirrorSuiteApp._axis_scale_mask(x, y, True, False), [False, False, True, True])
+    np.testing.assert_array_equal(MirrorSuiteApp._axis_scale_mask(x, y, False, True), [True, True, False, True])
+    np.testing.assert_array_equal(MirrorSuiteApp._axis_scale_mask(x, y, True, True), [False, False, False, True])
